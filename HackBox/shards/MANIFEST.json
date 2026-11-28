@@ -1,0 +1,10 @@
+{
+  "file": "HackBox.pt",
+  "total_bytes": 499624181,
+  "whole_sha256": "51c3317f5036e8eb7c1418755de490f5587b484b61ea0201d896072899e5d45c",
+  "shard_size_bytes": 20971520,
+  "shard_count": 24,
+  "built_from": "HackBox.py (same conversation), sha256 c26fdc12e894901ad8f78fb6f0e9007b5c00c4f7f6390d663eacc16787a51163",
+  "built": "2026-11-23T07:08Z",
+  "rejoin": "run ./rejoin.sh in this folder, or: cat HackBox.pt.part-* > HackBox.pt && sha256sum -c HackBox.pt.sha256"
+}

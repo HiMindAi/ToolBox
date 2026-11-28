@@ -1,0 +1,153 @@
+name: build-appbox-pt
+on:
+  workflow_dispatch:
+    inputs:
+      tests_only:
+        description: "Skip building/publishing the bundle; only run the Windows + Android tests against the existing release"
+        type: boolean
+        default: false
+permissions:
+  contents: write
+jobs:
+  build:
+    if: ${{ !inputs.tests_only && !contains(github.event.head_commit.message, '[tests-only]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - uses: actions/setup-node@v4
+        with: { node-version: "22" }
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android/sdk/ndk || true
+      - name: Build AppBox.pt (toolchains for linux AND windows, self-test, Android build, 50 MB shards)
+        # put [quick] in the commit message to skip packing/sharding and only get the self-test report + logs
+        run: |
+          EXTRA=""
+          if git log -1 --pretty=%B | grep -qi '\[quick\]'; then EXTRA="--no-pt"; fi
+          python AppBox/AppBox.py --home "$PWD/ab" bootstrap --hosts linux windows --out "$PWD/AppBox.pt" --shard-mb 50 $EXTRA
+        continue-on-error: true
+      - name: Collect outputs
+        run: |
+          cp ab/bootstrap_report.json . || true
+          mkdir -p out
+          cp bootstrap_report.json out/ || true
+          cp bootstrap_logs.zip out/ || true
+          cp AppBox.pt.shards/* out/ 2>/dev/null || true
+          ls -la out | head -100
+      - name: Publish release
+        if: ${{ !inputs.tests_only && !contains(github.event.head_commit.message, '[quick]') && !contains(github.event.head_commit.message, '[tests-only]') }}
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          gh release delete appbox-latest --yes --cleanup-tag || true
+          gh release create appbox-latest --title "AppBox.pt shards" --notes "Reassemble: python AppBox.py join <folder with these files> --out AppBox.pt  (verifies sha256)" out/*
+
+  test-android:
+    needs: build
+    if: ${{ !cancelled() && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env: { GH_TOKEN: "${{ github.token }}" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - uses: actions/setup-node@v4
+        with: { node-version: "22" }
+      - name: Free disk space (emulator + toolchain need it)
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android/sdk/ndk /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
+          df -h / | tail -1
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - name: Get AppBox.pt from the release shards and build the x86_64 APK
+        run: |
+          mkdir shards && gh release download appbox-latest -D shards
+          python AppBox/AppBox.py join shards --out "$PWD/AppBox.pt"
+          python AppBox/AppBox.py --pt AppBox.pt new demo --requirements six
+          rm -rf shards AppBox.pt     # toolchain is unpacked now; free the 6 GB
+          df -h / | tail -1
+          python AppBox/AppBox.py build demo --target android --abi x86_64 | tee android_build.json | tail -5
+      - name: Run the APK in an emulator and test it
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: default      # plain AOSP image: no Google Play services (their ANRs killed our app via a font-provider dependency)
+          script: bash -c 'for i in 1 2 3 4; do python AppBox/AppBox.py test-android demo --abi x86_64 > android_test_$i.json || true; done'
+      - name: Show result (4 runs; any failure fails the job and prints its diagnostics)
+        if: always()
+        run: |
+          python - <<'PY'
+          import json, glob, sys
+          bad = 0
+          for f in sorted(glob.glob("android_test_*.json")):
+              try:
+                  d = json.load(open(f))
+              except Exception as e:
+                  print(f, "unreadable:", e); bad += 1; continue
+              ok = d.get("success")
+              print(f, "PASS" if ok else "FAIL", {k: (v.get("status") or v.get("error"), v.get("attempts")) for k, v in d.get("requests", {}).items()}, "rotation:", d.get("rotation"))
+              if not ok:
+                  bad += 1
+                  for k in ("error", "pid", "start", "logcat_app", "logcat_crash_buffer", "logcat_last", "backend_log", "app_files", "device_probe"):
+                      if d.get(k):
+                          print("----", k); print(d[k])
+          sys.exit(1 if bad else 0)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-test
+          path: |
+            android_test_*.json
+            android_build.json
+            appbox_home/dist/demo-android-x86_64/screenshot.png
+
+  test-windows:
+    needs: build
+    if: ${{ !cancelled() && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env: { GH_TOKEN: "${{ github.token }}" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - uses: actions/setup-node@v4
+        with: { node-version: "22" }
+      - name: Get AppBox.pt from the release shards
+        shell: bash
+        run: |
+          mkdir -p /c/ab/shards && gh release download appbox-latest -D /c/ab/shards
+          python AppBox/AppBox.py join /c/ab/shards --out 'C:\ab\AppBox.pt'
+      - name: Native Windows build + headless test (bundled Python, no Python on PATH needed by the app)
+        shell: bash
+        run: |
+          A="python AppBox/AppBox.py --pt C:\\ab\\AppBox.pt --home C:\\ab\\h"
+          $A new demo --requirements six
+          $A build demo --target desktop > /c/ab/win_build.json; tail -c 3000 /c/ab/win_build.json
+          $A test demo > /c/ab/win_test_headless.json; cat /c/ab/win_test_headless.json
+      - name: Native window test (WebView2)
+        shell: bash
+        continue-on-error: true
+        run: |
+          A="python AppBox/AppBox.py --pt C:\\ab\\AppBox.pt --home C:\\ab\\h"
+          $A test demo --window > /c/ab/win_test_window.json; cat /c/ab/win_test_window.json
+      - name: Android build on a Windows host
+        shell: bash
+        continue-on-error: true
+        run: |
+          A="python AppBox/AppBox.py --pt C:\\ab\\AppBox.pt --home C:\\ab\\h"
+          $A build demo --target android --abi x86_64 > /c/ab/win_android.json || true
+          tail -c 5000 /c/ab/win_android.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-test
+          path: |
+            C:\ab\win_*.json
+            C:\ab\h\dist\demo-windows\app\data\backend.log

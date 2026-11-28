@@ -1,0 +1,27 @@
+name: webbox-test
+on:
+  push:
+    branches: [webbox, main]
+    paths: ["WebBox/**", ".github/workflows/webbox-test.yml"]
+  workflow_dispatch:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install requests beautifulsoup4 lxml trafilatura readability-lxml "yt-dlp[default]"
+      - run: python test_offline.py
+        working-directory: WebBox
+      - run: python test_page.py
+        working-directory: WebBox
+      - run: python test_cli.py
+        working-directory: WebBox
+      - run: python test_as_list.py
+        working-directory: WebBox
+      - run: python test_app_match.py
+        working-directory: WebBox
+      - run: python test_hf2.py
+        working-directory: WebBox
+        timeout-minutes: 15

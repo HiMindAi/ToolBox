@@ -1,0 +1,16 @@
+import tempfile, os, tarfile, web_box as w
+box = w.WebBox(); box.configure_storage(tempfile.mkdtemp(prefix="wb_"), quota_bytes=3_000_000_000)
+def show(label, r):
+    print(f"\n== {label}: files={len(r['files'])} errors={r['errors'][:2]} incomplete={r.get('incomplete')} selected={r.get('selected_bytes')} {r.get('seconds','')}s")
+    for f in r["files"]: print(f"  OK {f['repo_path']} {f['size']/1e6:.2f} MB verified={f['verified']} {f['sha256'][:12]}")
+    if r.get("tar"): print("  TAR", r["tar"]["path"].split("/")[-1], r["tar"]["size"], "bytes", r["tar"]["members"], "originals_kept", r["tar"]["originals_kept"])
+r = box.get_hf("prajjwal1/bert-tiny", list_only=True); print("listing:", [(x["path"], x["size"]) for x in r["listing"]])
+show("model, *.json (auto tar)", box.get_hf("prajjwal1/bert-tiny", files=["*.json", "*.txt"]))
+show("model, big file forced into shards", box.get_hf("prajjwal1/bert-tiny", files=["pytorch_model.bin"], shard_threshold=1_000_000, shard_bytes=4_000_000, tar=False))
+show("model, shard budget (2 shards/call) then resume", box.get_hf("prajjwal1/bert-tiny", files=["model.safetensors"], shard_threshold=1_000_000, shard_bytes=3_000_000, max_shards=2, tar=False))
+show("   ...resume", box.get_hf("prajjwal1/bert-tiny", files=["model.safetensors"], shard_threshold=1_000_000, shard_bytes=3_000_000, tar=False))
+show("dataset csv", box.get_hf("datasets/fka/awesome-chatgpt-prompts", files=["*.csv"]))
+show("file URL (blob)", box.get_hf("https://huggingface.co/prajjwal1/bert-tiny/blob/main/config.json"))
+show("gated repo, no token", box.get_hf("meta-llama/Llama-3.2-1B", list_only=True))
+show("missing repo", box.get_hf("nobody-xyz/does-not-exist-123", list_only=True))
+print("\nreport:", box.storage_report())

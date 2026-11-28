@@ -1,0 +1,67 @@
+name: webbox-run
+on:
+  workflow_dispatch:
+    inputs:
+      command:
+        description: "grab | get_app | get_program | get_hf | find_files | search | fetch_text | analyze_page | sharded_download"
+        required: true
+      args:
+        description: 'JSON object of keyword args, e.g. {"url": "https://example.com/file.zip"}'
+        required: true
+        default: "{}"
+      run_name:
+        description: "folder name under runs/ to commit results into (default: the run's own id)"
+        required: false
+        default: ""
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install requests beautifulsoup4 lxml trafilatura readability-lxml playwright "yt-dlp[default]"
+      - run: playwright install --with-deps chromium
+      - name: write cookies (if the WEBBOX_COOKIES secret is set)
+        env:
+          WEBBOX_COOKIES: ${{ secrets.WEBBOX_COOKIES }}
+        run: |
+          # Written to $RUNNER_TEMP, outside the checkout, so it can never be `git add`ed or show up in a
+          # diff/log. This is your own exported Netscape cookies.txt (from your own signed-in browser) --
+          # see WebBox/README.md for how to set the secret. Empty/unset secret -> no file, no cookies arg.
+          if [ -n "$WEBBOX_COOKIES" ]; then
+            printf '%s' "$WEBBOX_COOKIES" > "$RUNNER_TEMP/webbox_cookies.txt"
+            echo "cookies_path=$RUNNER_TEMP/webbox_cookies.txt" >> "$GITHUB_OUTPUT"
+          fi
+        id: cookies
+      - name: run
+        id: run
+        working-directory: WebBox
+        env:
+          WEBBOX_COMMAND: ${{ inputs.command }}
+          WEBBOX_ARGS: ${{ inputs.args }}
+          WEBBOX_COOKIES_PATH: ${{ steps.cookies.outputs.cookies_path }}
+        run: |
+          NAME="${{ inputs.run_name }}"
+          if [ -z "$NAME" ]; then NAME="run-${{ github.run_id }}-${{ github.run_attempt }}"; fi
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          mkdir -p "../runs/$NAME"
+          COOKIE_ARGS=()
+          if [ -n "$WEBBOX_COOKIES_PATH" ]; then COOKIE_ARGS=(--cookies-file "$WEBBOX_COOKIES_PATH"); fi
+          python3 webbox_cli.py "$WEBBOX_COMMAND" --args "$WEBBOX_ARGS" --out-dir "../runs/$NAME" "${COOKIE_ARGS[@]}" || echo "job_failed=1" >> "$GITHUB_ENV"
+      - name: commit results
+        run: |
+          git config user.name "webbox-run"
+          git config user.email "webbox-run@users.noreply.github.com"
+          git add "runs/${{ steps.run.outputs.name }}"
+          git commit -m "webbox-run: ${{ inputs.command }} -> runs/${{ steps.run.outputs.name }}" || echo "nothing to commit"
+          for i in 1 2 3; do
+            git pull --rebase origin "${GITHUB_REF_NAME}" && git push origin "HEAD:${GITHUB_REF_NAME}" && break
+            sleep 5
+          done
+      - name: fail the run if the command itself failed
+        if: env.job_failed == '1'
+        run: exit 1
