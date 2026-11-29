@@ -1,114 +1,173 @@
 # RepoAccessSkill
 
-**When to use this:** the very first thing to read in any fresh session before touching `HiMindAi/MyTools` at
-all — before HackBoxSkill.md, WebBoxSkill.md, or AppBoxSkill.md. This is Claude's own tool, for Claude's own
-direct use. It explains the plugin/tool that gets this repo onto disk in the first place, and a branching rule
-that must be followed every time, not just when convenient.
+**When to use this:** read this first in any fresh session before touching `HiMindAi/MyTools` — before
+HackBoxSkill.md, WebBoxSkill.md, or AppBoxSkill.md. It explains the two paths to get this repo onto disk,
+the right one to use in each situation, and the branching rule that applies afterward regardless of path.
 
-This file exists because past instances of Claude running under other accounts have reliably failed to use
-this correctly — either not attaching the repo at all, or attaching it and then working straight on `main`,
-letting diagnostic run output pile up there. Read this whole file before doing anything else.
+Past Claude instances have failed this reliably — not attaching the repo, or attaching and working straight
+on `main`. Read this whole file before doing anything else.
 
-## What "the plugin" actually is
+---
 
-It's not a GitHub App, OAuth flow, or anything the person has to configure. It's three Claude Code tools,
-always named with the `mcp__claude-code-remote__` prefix:
+## Two paths to repo access
 
-- `mcp__claude-code-remote__list_repos` — lists every repo this account can reach (owner/repo, URL,
-  visibility, last-push time). Takes an optional `query` to substring-filter.
-- `mcp__claude-code-remote__add_repo` — attaches one specific repo to *this* session so it can be cloned.
-  Takes `owner`, `repo`, and `access` (`"read"` or `"push"`). It does the real reachability/authorization
-  check server-side and mints credentials; its result includes the actual `git clone` command to run.
-- `mcp__claude-code-remote__register_repo_root` — tells the session "I cloned that repo to this path," so its
-  `CLAUDE.md` and skill files (this one included) get picked up on the *next* turn. Calling `add_repo` without
-  ever calling this afterward means the clone sits on disk but none of its skills actually load as skills.
+### Path A — MyTools.py + api.txt (the standard path, available in any session)
 
-## Exactly how to do it, in order
+`MyTools.py` is a Python class in the repo root that wraps all GitHub operations using a fine-grained
+Personal Access Token stored in `api.txt`. It doesn't require any special MCP tools, any plugin, or any
+session-specific credentials. Use this path whenever the user has provided an `api.txt` file.
 
-1. **Check first whether it's already here.** A session can persist across turns, so before attaching
-   anything, check whether a working clone already exists (e.g. `ls /home/claude/mytools` and `git -C
-   /home/claude/mytools remote -v` to confirm it's this repo with the right remote). If it's already a clean
-   clone of this repo, skip straight to step 5 — just `cd` into it and `git fetch`.
-2. Call `add_repo(owner="HiMindAi", repo="MyTools", access="push")`. Use `access: "push"` — this repo gets
-   committed to constantly (skill files, library fixes, and `webbox-run` results), so `"read"` isn't enough.
-   Do **not** pre-check with `curl`/`gh repo view`/`git ls-remote` first — an unauthenticated check can 404 on
-   a real, reachable private repo and wrongly convince you to skip the tool. Just call it.
-3. If it returns an authorization/policy error (GitHub not connected for this org, or this repo not in the
-   allowed set), that's a real wall, not a bug to work around — relay the tool's exact reason and the remedy
-   it names; don't keep retrying the same repo.
-4. If it succeeds, run the **exact** clone command the result gives you via Bash. Don't construct your own
-   `git clone` URL from memory — the one in the result carries the credentials that make it work.
-5. Immediately call `register_repo_root(owner="HiMindAi", repo="MyTools", directory="<wherever you cloned
-   it>")`. This step is easy to forget because nothing fails loudly if you skip it — the clone just silently
-   never becomes skill-aware. Always call it right after a clone that `add_repo` told you to make.
-6. One more real wrinkle, hit live: the remote used to be `https://github.com/HiMindAi/mytools` (lowercase) and
-   now redirects — `git push`/`fetch` still work through the redirect, but it's cleaner to fix it once per
-   clone: `git remote set-url origin https://github.com/HiMindAi/MyTools.git`.
+**When to use Path A:**
+- `api.txt` is present in the repo root or the user has just handed you a token
+- The session does **not** have `mcp__claude-code-remote__*` tools (most sessions on claude.ai/chat)
+- The session has those tools but you want reproducible operations the user can verify
 
-After that, this is an ordinary git repo: `git status`, `git log`, `git add`/`commit`/`push`, `gh workflow
-run`, etc. all work normally against it.
+**How to use it:**
+
+```python
+import sys; sys.path.insert(0, "/home/claude/mytools")
+from MyTools import MyTools
+
+mt = MyTools()           # reads api.txt, verifies token, detects existing clone
+mt.status()              # show current state
+mt.ensure_clone()        # clone if not already on disk (safe to call repeatedly)
+mt.branch("work/my-task")  # create + push a work branch
+mt.pull()                # git pull on current branch
+mt.push("commit message")  # git add -A, commit, push
+mt.run_workflow("webbox-run.yml", ref="work/my-task", inputs={"command":"fetch","args":"..."})
+```
+
+By default `api.txt` is read from beside `MyTools.py` (i.e., the repo root). If the user placed it
+elsewhere, pass `api_file="/path/to/api.txt"` to the constructor.
+
+**If `api.txt` is missing:** the user hasn't set up their private repo yet. Call
+`MyTools.print_setup_instructions()` to show them exactly what to do (create private repo, copy public
+repo into it, generate a fine-grained PAT scoped to that repo, write the token to `api.txt`). Then wait
+for their confirmation before proceeding.
+
+```python
+from MyTools import MyTools
+MyTools.print_setup_instructions()   # prints the 4-step setup guide
+```
+
+The setup guide directs them to:
+1. Create an empty private GitHub repo (github.com/new)
+2. Clone `https://github.com/HiMindAi/MyTools.git` and push it to their private repo
+3. Generate a fine-grained PAT: github.com/settings/tokens?type=beta — scope to their private repo only,
+   Contents read+write, Metadata read-only
+4. Write the token to `api.txt` in the repo root (one line, never commit it — it's in `.gitignore`)
+5. Tell you: "api.txt is ready, the repo is <user>/MyTools"
+
+Then: `mt = MyTools(owner_repo="<user>/MyTools")` and `mt.ensure_clone()`.
+
+---
+
+### Path B — mcp__claude-code-remote__* tools (available only in special sessions)
+
+Three injected tools that some sessions get from Anthropic's backend:
+
+- `mcp__claude-code-remote__list_repos` — lists repos this account can reach
+- `mcp__claude-code-remote__add_repo` — attaches a repo (mints auth credentials), returns the exact
+  `git clone` command to run
+- `mcp__claude-code-remote__register_repo_root` — tells the session "I cloned to this path" so skill
+  files load on the next turn
+
+**When to use Path B:**
+- These tools are actually present in the session (check with ToolSearch or look for them in your tool list)
+- Path A is not available (no `api.txt` and user hasn't set up a private repo)
+
+**How to use it, in order:**
+
+1. Check if a clone already exists: `ls /home/claude/mytools` and `git -C /home/claude/mytools remote -v`.
+   If it's already a clean clone of this repo, skip to step 5 — just `git fetch`.
+2. Call `add_repo(owner="HiMindAi", repo="MyTools", access="push")`. Always `access: "push"` — this repo
+   is committed to constantly. Do **not** pre-check with curl/gh/ls-remote; unauthenticated checks can
+   404 on a real, reachable private repo.
+3. If add_repo returns an authorization/policy error, relay the tool's exact reason. Don't retry.
+4. Run the **exact** clone command the result gives you. Don't construct your own URL — the one in the
+   result carries the credentials.
+5. Call `register_repo_root(owner="HiMindAi", repo="MyTools", directory="<where you cloned it>")`.
+   This step is easy to forget and nothing fails loudly if you skip it — but the clone never becomes
+   skill-aware without it. Always do it right after the clone.
+6. Fix the remote URL once per clone: `git remote set-url origin https://github.com/HiMindAi/MyTools.git`
+
+---
+
+## Which path in which session?
+
+| Situation | Path |
+|---|---|
+| `api.txt` is present | A — MyTools.py |
+| Session has `mcp__claude-code-remote__*` tools, no `api.txt` | B — repo tools |
+| Neither | Print setup instructions (Path A setup), wait for user |
+| Both available | A (more portable, doesn't depend on special session) |
+
+---
 
 ## The branching rule — always branch before using the repo
 
-**Never work directly on `main`.** Before doing anything in this repo in a session — before triggering
-`webbox-run.yml`, before editing `WebBox/web_box.py`, before anything — create and check out a fresh branch:
+**Never work directly on `main`.** Before doing anything — before triggering `webbox-run.yml`, before
+editing any file, before anything — create and check out a fresh branch:
 
 ```bash
-cd /home/claude/mytools   # or wherever you cloned it
+cd /home/claude/mytools
 git checkout main -q && git pull -q origin main
 git checkout -b work/<short-task-slug>   # e.g. work/pull-monbots-apk
 git push -u origin work/<short-task-slug>
 ```
 
-**Why this matters, concretely:** `webbox-run.yml` commits whatever a run produced into `runs/<name>/` on
-whatever ref it was triggered against (`--ref`). Every WebBox job triggered with `--ref main` lands a commit on
-`main`, whether the run succeeded, partially failed, or was pure throwaway verification (the "pull something,
-check it, then `git rm -r` it" pattern this project uses constantly). If cleanup is ever forgotten, skipped
-because the session ended mid-task, or a run raises an exception, `main`'s history fills up with diagnostic
-noise permanently. **This is confirmed, not theoretical**: triggering `webbox-run.yml --ref main` always
-commits a `runs/<name>/` folder to `main` *even when the command itself fails/raises* (`webbox_cli.py` still
-writes and commits `result.json` with the traceback — see WebBoxSkill.md). Branching first is what actually
-stops this, because the one thing that decides which ref gets the commit is the `--ref` flag:
+Or using MyTools.py:
+```python
+mt.ensure_clone()
+mt.branch("work/<short-task-slug>")
+```
+
+**Why:** `webbox-run.yml` commits whatever a run produced into `runs/<name>/` on whatever ref it was
+triggered against (`--ref`). Every job triggered with `--ref main` permanently lands a commit on `main`,
+even if the run fails (the CLI still writes and commits `result.json` with the traceback). Branching is
+what stops this — the `--ref` flag decides which ref gets the commit:
 
 ```bash
-# wrong -- lands on main even for a disposable check
+# wrong — lands on main even for throwaway checks
 gh workflow run webbox-run.yml --ref main -f command=... -f args='...'
 
-# right -- lands on your branch instead
+# right — lands on your branch
 gh workflow run webbox-run.yml --ref work/<short-task-slug> -f command=... -f args='...'
 ```
 
-This was verified live (2026-11-28): a `search` run triggered with `--ref verify-branch-policy` committed
-`runs/branch-policy-check/` only to that branch — `main`'s tree never contained it, confirmed by diffing
-`origin/main` against `origin/verify-branch-policy` after the run completed. Same mechanism, so trust it.
+Verified live (2026-11-28): a `search` run triggered with `--ref verify-branch-policy` committed
+`runs/branch-policy-check/` only to that branch. `main`'s tree never contained it.
 
-**When something is actually worth keeping on `main`** (a real fix to `web_box.py`/`webbox_cli.py`, a new/
-updated skill file, anything meant to persist) — commit that specific, deliberate change directly to `main`
-once it's done and tested, same as always. The branch is only to keep throwaway/diagnostic `webbox-run` output
-off `main`; it isn't a ban on ever touching `main` again.
+**When something is worth keeping on `main`** (a real fix to a tool, a new skill file, anything that
+should persist) — commit that specific change to `main` once it's done and tested.
 
-**Cleaning up a branch when its purpose is served — a real, tested limitation:** you cannot delete a remote
-branch from this session. Both of these fail with the same cause, confirmed live:
+---
+
+## Remote branch deletion is blocked
+
+You cannot delete remote branches from this sandbox:
+
 ```
 git push origin --delete work/<slug>                              # -> HTTP 403
-gh api -X DELETE repos/HiMindAi/MyTools/git/refs/heads/work/<slug> # -> "Write access to this GitHub API path
-                                                                    #     is not permitted through this proxy."
+gh api -X DELETE repos/HiMindAi/MyTools/git/refs/heads/work/<slug> # -> "Write access ... not permitted"
 ```
-This is a deliberate restriction on destructive ref operations through the environment's proxy, not a bug, and
-not something to retry or work around. So: don't bother trying to delete a remote branch. Leave throwaway
-branches in place once you're done with them (they cost nothing — they don't touch `main`, and a stray branch
-is a non-issue compared to a cluttered `main` history) or, if it actually matters to have them gone, tell the
-person which branch name(s) are safe to delete and let them delete it from GitHub themselves. Deleting a
-**local** branch is fine and unrestricted (`git branch -D work/<slug>`) — it's only the remote ref deletion
-that's blocked.
 
-There was already a long-lived `webbox` branch in this repo before this rule was written; its purpose/history
-wasn't re-verified when this was written, so don't assume it's "the" scratch branch to reuse — making a fresh
-`work/<slug>` branch per task is simpler and avoids any doubt about what's safely disposable.
+This is a deliberate proxy restriction, not a bug. Don't retry it. Leave throwaway branches in place
+(they cost nothing), or tell the user which branches are safe to delete via GitHub's UI.
+Deleting a **local** branch is fine: `git branch -D work/<slug>`.
+
+---
+
+## api.txt safety
+
+`api.txt` is in `.gitignore` and must never be committed. If it's accidentally committed, the user should
+rotate the token immediately at https://github.com/settings/tokens. Claude should never log, print, or
+include the token value in any output, commit message, or file other than `api.txt` itself.
+
+---
 
 ## Updating this skill file
 
-If the clone/attach flow changes, if `add_repo`/`register_repo_root` behave differently, or if the remote
-branch deletion restriction above ever turns out to be wrong, update this file in the same commit — the next
-instance of you reading it has no memory of why it's out of date, and is exactly the audience this file is
-for.
+If the clone/attach flow changes, if MyTools.py gains or loses methods, if the branching rule turns out
+wrong, or if the remote-branch-delete restriction is ever lifted — update this file in the same commit.
+The next Claude reading it has no memory of what changed and no way to know it's stale.
