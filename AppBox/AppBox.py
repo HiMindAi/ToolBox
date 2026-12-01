@@ -1595,6 +1595,9 @@ public class MainActivity extends Activity {{
 }}
 """,
         }
+        aopts = self._android_options(p)
+        if aopts:
+            self._android_extend(files, out, p, pkg, abi, soname, aopts, steps)
         for rel, txt in files.items():
             fp = os.path.join(out, rel)
             os.makedirs(os.path.dirname(fp), exist_ok=True)
@@ -1626,6 +1629,200 @@ public class MainActivity extends Activity {{
             res["success"] = False
             res["note"] = "Project generated but not built; missing: " + "; ".join(missing)
         return res
+
+    # ══ optional Android settings (app.json → "android"); without them the generated app is exactly the minimal AppBox container ══
+    #   {"android": {"label": "My App", "icon": "icon.png",
+    #                "permissions": ["WAKE_LOCK", ...],            short names (android.permission.*) or full names
+    #                "native_libs": {"dir": "native", "load": ["mylib"]},   <dir>/<abi>/lib<name>.so are packed and System.loadLibrary'd;
+    #                                                              the path is exported to Python as APPBOX_LIB_<NAME>
+    #                "fullscreen_video": true,                     WebChromeClient custom view (HTML5 fullscreen) + autoplay without a tap
+    #                "back_js": "window.App && App.back()",        JS expression run on Back; truthy = handled, otherwise the app goes to the background
+    #                "all_files_access": true,                     exposes window.AppBoxNative.hasAllFiles()/requestAllFiles()
+    #                "keep_alive": true,                           foreground service (media playback) so audio keeps playing with the screen off
+    #                "background": "#0a0900",                      window/WebView colour behind the page
+    #                "java_src": "android/java",                   *.java copied into the app package (@PKG@ is replaced by the package name)
+    #                "manifest_application": "<service .../>",     raw XML added inside <application>
+    #                "bridge_class": "HavenBridge"}}               class with static attach(Activity, FrameLayout root, WebView), onStart(), onStop(), keepAlive(), onDestroy(boolean finishing)
+    #                                                              — lets a project add its own JS interface / native views; keepAlive()=true keeps the Python server running after the Activity is gone
+    def _android_options(self, project_dir: str) -> Dict[str, Any]:
+        try:
+            with open(os.path.join(project_dir, "app.json"), encoding="utf-8") as fh:
+                a = json.load(fh).get("android")
+            return a if isinstance(a, dict) and a else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _android_extend(self, files: Dict[str, str], out: str, project_dir: str, pkg: str, abi: str, soname: str, o: Dict[str, Any],
+                        steps: Dict[str, Any]) -> None:
+        perms = []
+        for x in ["INTERNET"] + list(o.get("permissions") or []):
+            x = str(x)
+            x = x if "." in x else "android.permission." + x
+            if x not in perms:
+                perms.append(x)
+        keep = bool(o.get("keep_alive"))
+        allfiles = bool(o.get("all_files_access"))
+        if keep:
+            for x in ("FOREGROUND_SERVICE", "FOREGROUND_SERVICE_MEDIA_PLAYBACK", "WAKE_LOCK", "POST_NOTIFICATIONS"):
+                x = "android.permission." + x
+                if x not in perms:
+                    perms.append(x)
+        if allfiles:
+            for x in ("MANAGE_EXTERNAL_STORAGE", "READ_EXTERNAL_STORAGE", "WRITE_EXTERNAL_STORAGE"):
+                x = "android.permission." + x
+                if x not in perms:
+                    perms.append(x)
+        # native libraries
+        libs: List[str] = []
+        nl = o.get("native_libs") or {}
+        if nl:
+            src = os.path.join(project_dir, str(nl.get("dir") or "native"), abi)
+            jni = os.path.join(out, "app", "src", "main", "jniLibs", abi)
+            os.makedirs(jni, exist_ok=True)
+            found = sorted(f for f in os.listdir(src) if f.endswith(".so")) if os.path.isdir(src) else []
+            for f in found:
+                shutil.copy2(os.path.join(src, f), jni)
+            steps["native_libs"] = {"success": bool(found), "abi": abi, "copied": found, "from": src}
+            libs = [str(n) for n in (nl.get("load") or [])]
+        # icon + label
+        icon_attr = ""
+        if o.get("icon"):
+            ic = os.path.join(project_dir, str(o["icon"]))
+            if os.path.isfile(ic):
+                dst = os.path.join(out, "app", "src", "main", "res", "mipmap-xxxhdpi")
+                os.makedirs(dst, exist_ok=True)
+                shutil.copy2(ic, os.path.join(dst, "ic_launcher.png"))
+                icon_attr = ' android:icon="@mipmap/ic_launcher"'
+        label = str(o.get("label") or os.path.basename(out).split("-android")[0])
+        bg = str(o.get("background") or "#000000")
+        bgint = "0xFF" + bg.lstrip("#").upper()[:6]
+        service_decl = (f'    <service android:name=".KeepAliveService" android:exported="false" android:foregroundServiceType="mediaPlayback"/>\n' if keep else "")
+        uses = "".join(f'  <uses-permission android:name="{x}"/>\n' for x in perms)
+        files["app/src/main/AndroidManifest.xml"] = f"""<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+{uses}  <application android:label="{label}"{icon_attr} android:usesCleartextTraffic="true" android:requestLegacyExternalStorage="true" android:largeHeap="true">
+    <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|locale|layoutDirection|density|uiMode|fontScale|colorMode|mcc|mnc">
+      <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+    </activity>
+{service_decl}{str(o.get("manifest_application") or "")}
+  </application>
+</manifest>
+"""
+        loads = "".join(f'System.loadLibrary("{n}"); ' for n in libs)
+        setenv = "".join(f'Os.setenv("APPBOX_LIB_{n.upper()}", getApplicationInfo().nativeLibraryDir + "/lib{n}.so", true); ' for n in libs)
+        back_js = str(o.get("back_js") or "false").replace("\\", "\\\\").replace('"', '\\"')
+        fullscreen = bool(o.get("fullscreen_video", True))
+        br = str(o.get("bridge_class") or "")
+        java = r"""package @PKG@;
+import android.app.Activity; import android.content.Intent; import android.net.Uri; import android.os.*; import android.provider.Settings; import android.system.Os;
+import android.view.*; import android.webkit.*; import android.widget.FrameLayout; import android.Manifest; import android.content.pm.PackageManager;
+import java.io.*;
+public class MainActivity extends Activity {
+  static { System.loadLibrary("@PYSO@"); System.loadLibrary("appbox"); @LOADS@ }
+  native int start(String dir); native void stop();
+  WebView w; FrameLayout root; View custom; WebChromeClient.CustomViewCallback customCb;
+  static int PORT = -1; static MainActivity LAST;
+  static synchronized void releaseServerIfOrphaned() { MainActivity m = LAST; if (m != null && m.isDestroyed()) { try { m.stop(); } catch (Throwable t) { } PORT = -1; LAST = null; } }
+  void copy(String from, File to) throws IOException {
+    String[] kids = getAssets().list(from);
+    if (kids != null && kids.length > 0) { to.mkdirs(); for (String k : kids) copy(from + "/" + k, new File(to, k)); return; }
+    try (InputStream in = getAssets().open(from); OutputStream o = new FileOutputStream(to)) { byte[] b = new byte[65536]; int n; while ((n = in.read(b)) > 0) o.write(b, 0, n); }
+  }
+  public class Native {
+    @JavascriptInterface public boolean hasAllFiles() { return Build.VERSION.SDK_INT >= 30 ? Environment.isExternalStorageManager() : checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED; }
+    @JavascriptInterface public void requestAllFiles() { runOnUiThread(() -> {
+      if (Build.VERSION.SDK_INT >= 30) {
+        try { startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:" + getPackageName()))); }
+        catch (Exception e) { startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)); }
+      } else requestPermissions(new String[]{Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.WRITE_EXTERNAL_STORAGE}, 1);
+    }); }
+  }
+  @Override protected void onCreate(Bundle s) {
+    super.onCreate(s);
+    try {
+      @SETENV@
+      getWindow().setStatusBarColor(@BG@); getWindow().setNavigationBarColor(@BG@);
+      File dir = new File(getFilesDir(), "app");
+      File mark = new File(dir, ".ready@STAMP@");
+      if (!mark.exists()) { copy("app", dir); mark.createNewFile(); }
+      LAST = this;
+      int port = PORT > 0 ? PORT : start(dir.getAbsolutePath()); PORT = port;
+      root = new FrameLayout(this); root.setBackgroundColor(@BG@);
+      w = new WebView(this); w.setBackgroundColor(@BG@); root.addView(w, new FrameLayout.LayoutParams(-1, -1)); setContentView(root);
+      WebSettings ws = w.getSettings(); ws.setJavaScriptEnabled(true); ws.setDomStorageEnabled(true); ws.setMediaPlaybackRequiresUserGesture(false);
+      w.addJavascriptInterface(new Native(), "AppBoxNative");
+      @BRIDGE_ATTACH@
+      w.setWebChromeClient(new WebChromeClient() {
+        @Override public void onShowCustomView(View v, CustomViewCallback cb) {
+          if (!@FULLSCREEN@) { cb.onCustomViewHidden(); return; }
+          if (custom != null) { cb.onCustomViewHidden(); return; }
+          custom = v; customCb = cb; root.addView(v, new FrameLayout.LayoutParams(-1, -1)); w.setVisibility(View.GONE);
+          getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+        }
+        @Override public void onHideCustomView() { hideCustom(); }
+      });
+      w.loadUrl("http://127.0.0.1:" + port + "/");
+      @KEEPALIVE@
+      android.util.Log.i("AppBox", "WebView loading http://127.0.0.1:" + port + "/");
+    } catch (Throwable e) { android.util.Log.e("AppBox", "startup failed", e); throw new RuntimeException(e); }
+  }
+  void hideCustom() {
+    if (custom == null) return;
+    root.removeView(custom); custom = null; w.setVisibility(View.VISIBLE);
+    getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_VISIBLE);
+    if (customCb != null) { try { customCb.onCustomViewHidden(); } catch (Throwable t) { } customCb = null; }
+  }
+  @Override public void onBackPressed() {
+    if (custom != null) { hideCustom(); return; }
+    if (w == null) { super.onBackPressed(); return; }
+    w.evaluateJavascript("(function(){try{return !!(@BACKJS@)}catch(e){return false}})()", v -> { if (!"true".equals(v)) moveTaskToBack(true); });
+  }
+  @Override protected void onStart() { super.onStart(); android.util.Log.i("AppBox", "lifecycle onStart"); @BRIDGE_START@ }
+  @Override protected void onStop() { android.util.Log.i("AppBox", "lifecycle onStop"); @BRIDGE_STOP@ super.onStop(); }
+  @Override protected void onDestroy() {
+    android.util.Log.i("AppBox", "lifecycle onDestroy (isFinishing=" + isFinishing() + ", changingConfig=" + isChangingConfigurations() + ")");
+    if (isFinishing()) { @STOPSVC@ }
+    @BRIDGE_DESTROY@
+    if (!(@KEEPSERVER@)) { stop(); PORT = -1; LAST = null; }
+    super.onDestroy();
+  }
+}
+"""
+        keepalive = ('if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 2);\n'
+                     '      Intent svc = new Intent(this, KeepAliveService.class); if (Build.VERSION.SDK_INT >= 26) startForegroundService(svc); else startService(svc);') if keep else ""
+        for k, v in {"@PKG@": pkg, "@PYSO@": soname, "@LOADS@": loads, "@SETENV@": setenv, "@BG@": bgint, "@STAMP@": str(int(time.time())), "@FULLSCREEN@": "true" if fullscreen else "false",
+                     "@KEEPALIVE@": keepalive, "@BRIDGE_ATTACH@": (br + ".attach(this, root, w);") if br else "", "@BRIDGE_START@": (br + ".onStart();") if br else "",
+                     "@BRIDGE_STOP@": (br + ".onStop();") if br else "", "@BRIDGE_DESTROY@": (br + ".onDestroy(isFinishing());") if br else "",
+                     "@KEEPSERVER@": ("isFinishing() && " + br + ".keepAlive()") if br else "false", "@BACKJS@": back_js, "@STOPSVC@": "stopService(new Intent(this, KeepAliveService.class));" if keep else ""}.items():
+            java = java.replace(k, v)
+        files[f"app/src/main/java/{pkg.replace('.', '/')}/MainActivity.java"] = java
+        if o.get("java_src"):
+            jd = os.path.join(project_dir, str(o["java_src"]))
+            copied = []
+            for f in sorted(os.listdir(jd)) if os.path.isdir(jd) else []:
+                if f.endswith(".java"):
+                    with open(os.path.join(jd, f), encoding="utf-8") as fh:
+                        files[f"app/src/main/java/{pkg.replace('.', '/')}/{f}"] = fh.read().replace("@PKG@", pkg)
+                    copied.append(f)
+            steps["java_src"] = {"success": bool(copied), "copied": copied, "from": jd}
+        if keep:
+            files[f"app/src/main/java/{pkg.replace('.', '/')}/KeepAliveService.java"] = r"""package @PKG@;
+import android.app.*; import android.content.Intent; import android.content.pm.ServiceInfo; import android.os.*;
+public class KeepAliveService extends Service {
+  PowerManager.WakeLock lock;
+  @Override public IBinder onBind(Intent i) { return null; }
+  @Override public int onStartCommand(Intent i, int flags, int id) {
+    NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+    if (Build.VERSION.SDK_INT >= 26) nm.createNotificationChannel(new NotificationChannel("keepalive", "Playback", NotificationManager.IMPORTANCE_LOW));
+    PendingIntent pi = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_IMMUTABLE);
+    Notification.Builder b = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, "keepalive") : new Notification.Builder(this);
+    Notification n = b.setContentTitle("@LABEL@").setContentText("Keeps playing in the background").setSmallIcon(android.R.drawable.ic_media_play).setContentIntent(pi).setOngoing(true).build();
+    if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK); else startForeground(1, n);
+    if (lock == null) { lock = ((PowerManager) getSystemService(POWER_SERVICE)).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "@PKG@:keepalive"); lock.acquire(); }
+    return START_STICKY;
+  }
+  @Override public void onDestroy() { if (lock != null && lock.isHeld()) lock.release(); super.onDestroy(); }
+}
+""".replace("@PKG@", pkg).replace("@LABEL@", label.replace('"', ''))
 
     # ══ toolchain: everything needed to build desktop + Android apps, fetched into <home>/toolchain ══
     #   toolchain/<host>/{jdk, android-sdk, llvm-mingw}   host-specific binaries, one folder per host OS (windows, linux, macos)
