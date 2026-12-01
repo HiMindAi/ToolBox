@@ -1640,6 +1640,7 @@ public class MainActivity extends Activity {{
     #                "all_files_access": true,                     exposes window.AppBoxNative.hasAllFiles()/requestAllFiles()
     #                "keep_alive": true,                           foreground service (media playback) so audio keeps playing with the screen off
     #                "background": "#0a0900",                      window/WebView colour behind the page
+    #                "no_action_bar": true,                        hide the system title strip — the app draws its own UI
     #                "java_src": "android/java",                   *.java copied into the app package (@PKG@ is replaced by the package name)
     #                "manifest_application": "<service .../>",     raw XML added inside <application>
     #                "bridge_class": "HavenBridge"}}               class with static attach(Activity, FrameLayout root, WebView), onStart(), onStop(), keepAlive(), onDestroy(boolean finishing)
@@ -1694,12 +1695,13 @@ public class MainActivity extends Activity {{
                 shutil.copy2(ic, os.path.join(dst, "ic_launcher.png"))
                 icon_attr = ' android:icon="@mipmap/ic_launcher"'
         label = str(o.get("label") or os.path.basename(out).split("-android")[0])
+        theme_attr = ' android:theme="@android:style/Theme.DeviceDefault.NoActionBar"' if o.get("no_action_bar") else ""
         bg = str(o.get("background") or "#000000")
         bgint = "0xFF" + bg.lstrip("#").upper()[:6]
         service_decl = (f'    <service android:name=".KeepAliveService" android:exported="false" android:foregroundServiceType="mediaPlayback"/>\n' if keep else "")
         uses = "".join(f'  <uses-permission android:name="{x}"/>\n' for x in perms)
         files["app/src/main/AndroidManifest.xml"] = f"""<manifest xmlns:android="http://schemas.android.com/apk/res/android">
-{uses}  <application android:label="{label}"{icon_attr} android:usesCleartextTraffic="true" android:requestLegacyExternalStorage="true" android:largeHeap="true">
+{uses}  <application android:label="{label}"{icon_attr}{theme_attr} android:usesCleartextTraffic="true" android:requestLegacyExternalStorage="true" android:largeHeap="true">
     <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|locale|layoutDirection|density|uiMode|fontScale|colorMode|mcc|mnc">
       <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
     </activity>
@@ -1708,14 +1710,14 @@ public class MainActivity extends Activity {{
 </manifest>
 """
         loads = "".join(f'System.loadLibrary("{n}"); ' for n in libs)
-        setenv = "".join(f'Os.setenv("APPBOX_LIB_{n.upper()}", getApplicationInfo().nativeLibraryDir + "/lib{n}.so", true); ' for n in libs)
+        setenv = 'Os.setenv("TMPDIR", getCacheDir().getAbsolutePath(), true); Os.setenv("SQLITE_TMPDIR", getCacheDir().getAbsolutePath(), true); Os.setenv("HOME", getFilesDir().getAbsolutePath(), true); ' + "".join(f'Os.setenv("APPBOX_LIB_{n.upper()}", getApplicationInfo().nativeLibraryDir + "/lib{n}.so", true); ' for n in libs)
         back_js = str(o.get("back_js") or "false").replace("\\", "\\\\").replace('"', '\\"')
         fullscreen = bool(o.get("fullscreen_video", True))
         br = str(o.get("bridge_class") or "")
         java = r"""package @PKG@;
 import android.app.Activity; import android.content.Intent; import android.net.Uri; import android.os.*; import android.provider.Settings; import android.system.Os;
 import android.view.*; import android.webkit.*; import android.widget.FrameLayout; import android.Manifest; import android.content.pm.PackageManager;
-import java.io.*;
+import java.io.*; import android.widget.*;
 public class MainActivity extends Activity {
   static { System.loadLibrary("@PYSO@"); System.loadLibrary("appbox"); @LOADS@ }
   native int start(String dir); native void stop();
@@ -1736,21 +1738,64 @@ public class MainActivity extends Activity {
       } else requestPermissions(new String[]{Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.WRITE_EXTERNAL_STORAGE}, 1);
     }); }
   }
+  // ── startup: the window appears at once with a splash; unpacking the app and starting Python happen off the UI thread ──
+  LinearLayout splash; TextView splashStatus, splashTitle; ProgressBar splashBar; Button splashBtn; boolean pageFailed; volatile boolean starting;
+  int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density + 0.5f); }
+  void buildSplash(String label) {
+    splash = new LinearLayout(this); splash.setOrientation(LinearLayout.VERTICAL); splash.setGravity(Gravity.CENTER); splash.setBackgroundColor(@BG@); splash.setPadding(dp(24), dp(24), dp(24), dp(24));
+    splash.setClickable(true);
+    int ic = getResources().getIdentifier("ic_launcher", "mipmap", getPackageName());
+    if (ic != 0) { ImageView iv = new ImageView(this); iv.setImageResource(ic); splash.addView(iv, new LinearLayout.LayoutParams(dp(96), dp(96))); }
+    splashTitle = new TextView(this); splashTitle.setText(label); splashTitle.setTextColor(0xFFF0E6C8); splashTitle.setTextSize(22); splashTitle.setGravity(Gravity.CENTER); splashTitle.setPadding(0, dp(12), 0, dp(8));
+    splash.addView(splashTitle);
+    splashBar = new ProgressBar(this); splash.addView(splashBar, new LinearLayout.LayoutParams(dp(40), dp(40)));
+    splashStatus = new TextView(this); splashStatus.setTextColor(0xFFB8AF98); splashStatus.setTextSize(14); splashStatus.setGravity(Gravity.CENTER); splashStatus.setPadding(0, dp(12), 0, 0);
+    ScrollView sc = new ScrollView(this); sc.addView(splashStatus); splash.addView(sc, new LinearLayout.LayoutParams(-1, -2));
+    splashBtn = new Button(this); splashBtn.setText("Try again"); splashBtn.setVisibility(View.GONE); splashBtn.setOnClickListener(v -> begin()); splash.addView(splashBtn);
+    root.addView(splash, new FrameLayout.LayoutParams(-1, -1));
+  }
+  void status(String t) { runOnUiThread(() -> { if (splashStatus != null) splashStatus.setText(t); }); }
+  void failed(String why, Throwable e) {
+    StringBuilder sb = new StringBuilder(why);
+    if (e != null) { StringWriter sw = new StringWriter(); e.printStackTrace(new PrintWriter(sw)); sb.append("\n\n").append(sw.toString().length() > 1500 ? sw.toString().substring(0, 1500) : sw.toString()); }
+    try { File lf = new File(getFilesDir(), "app/data/backend.log"); if (lf.exists()) { byte[] b = new byte[(int) Math.min(lf.length(), 3000)]; try (RandomAccessFile r = new RandomAccessFile(lf, "r")) { r.seek(Math.max(0, lf.length() - b.length)); r.readFully(b); } sb.append("\n\n--- app log ---\n").append(new String(b, "UTF-8")); } } catch (Throwable t) { }
+    android.util.Log.e("AppBox", sb.toString());
+    runOnUiThread(() -> { starting = false; splash.setVisibility(View.VISIBLE); splashBar.setVisibility(View.GONE); splashBtn.setVisibility(View.VISIBLE); splashTitle.setText("Couldn't start"); splashStatus.setTextSize(11); splashStatus.setTypeface(android.graphics.Typeface.MONOSPACE); splashStatus.setText(sb.toString()); });
+  }
+  void begin() {
+    if (starting) return; starting = true; pageFailed = false;
+    splashBar.setVisibility(View.VISIBLE); splashBtn.setVisibility(View.GONE); splashTitle.setText("@LABEL@"); splashStatus.setTextSize(14); splashStatus.setTypeface(android.graphics.Typeface.DEFAULT);
+    new Thread(() -> {
+      try {
+        @SETENV@
+        File dir = new File(getFilesDir(), "app");
+        File mark = new File(dir, ".ready@STAMP@");
+        if (PORT <= 0 && !mark.exists()) { status("Unpacking (first launch only)…"); copy("app", dir); mark.createNewFile(); }
+        int port = PORT;
+        if (port <= 0) { status("Starting…"); port = start(dir.getAbsolutePath()); }
+        if (port <= 0) { failed("The app's engine did not start.", null); return; }
+        PORT = port; final int fp = port;
+        runOnUiThread(() -> { w.loadUrl("http://127.0.0.1:" + fp + "/"); @KEEPALIVE@ });
+      } catch (Throwable e) { failed("Startup failed.", e); }
+    }).start();
+  }
   @Override protected void onCreate(Bundle s) {
     super.onCreate(s);
     try {
-      @SETENV@
       getWindow().setStatusBarColor(@BG@); getWindow().setNavigationBarColor(@BG@);
-      File dir = new File(getFilesDir(), "app");
-      File mark = new File(dir, ".ready@STAMP@");
-      if (!mark.exists()) { copy("app", dir); mark.createNewFile(); }
       LAST = this;
-      int port = PORT > 0 ? PORT : start(dir.getAbsolutePath()); PORT = port;
       root = new FrameLayout(this); root.setBackgroundColor(@BG@);
       w = new WebView(this); w.setBackgroundColor(@BG@); root.addView(w, new FrameLayout.LayoutParams(-1, -1)); setContentView(root);
+      buildSplash("@LABEL@");
       WebSettings ws = w.getSettings(); ws.setJavaScriptEnabled(true); ws.setDomStorageEnabled(true); ws.setMediaPlaybackRequiresUserGesture(false);
       w.addJavascriptInterface(new Native(), "AppBoxNative");
       @BRIDGE_ATTACH@
+      w.setWebViewClient(new WebViewClient() {
+        @Override public void onPageFinished(WebView v, String url) { if (!pageFailed && splash != null) { splash.setVisibility(View.GONE); starting = false; } }
+        @Override public void onReceivedError(WebView v, WebResourceRequest r, WebResourceError e) {
+          if (r.isForMainFrame()) { pageFailed = true; failed("The page could not be loaded: " + e.getDescription(), null); }
+        }
+      });
       w.setWebChromeClient(new WebChromeClient() {
         @Override public void onShowCustomView(View v, CustomViewCallback cb) {
           if (!@FULLSCREEN@) { cb.onCustomViewHidden(); return; }
@@ -1760,9 +1805,7 @@ public class MainActivity extends Activity {
         }
         @Override public void onHideCustomView() { hideCustom(); }
       });
-      w.loadUrl("http://127.0.0.1:" + port + "/");
-      @KEEPALIVE@
-      android.util.Log.i("AppBox", "WebView loading http://127.0.0.1:" + port + "/");
+      begin();
     } catch (Throwable e) { android.util.Log.e("AppBox", "startup failed", e); throw new RuntimeException(e); }
   }
   void hideCustom() {
@@ -1790,8 +1833,8 @@ public class MainActivity extends Activity {
         keepalive = ('if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 2);\n'
                      '      Intent svc = new Intent(this, KeepAliveService.class); if (Build.VERSION.SDK_INT >= 26) startForegroundService(svc); else startService(svc);') if keep else ""
         for k, v in {"@PKG@": pkg, "@PYSO@": soname, "@LOADS@": loads, "@SETENV@": setenv, "@BG@": bgint, "@STAMP@": str(int(time.time())), "@FULLSCREEN@": "true" if fullscreen else "false",
-                     "@KEEPALIVE@": keepalive, "@BRIDGE_ATTACH@": (br + ".attach(this, root, w);") if br else "", "@BRIDGE_START@": (br + ".onStart();") if br else "",
-                     "@BRIDGE_STOP@": (br + ".onStop();") if br else "", "@BRIDGE_DESTROY@": (br + ".onDestroy(isFinishing());") if br else "",
+                     "@KEEPALIVE@": keepalive, "@LABEL@": label.replace('"', ''), "@BRIDGE_ATTACH@": ("try { " + br + ".attach(this, root, w); } catch (Throwable t) { android.util.Log.e(\"AppBox\", \"bridge hook failed\", t); }") if br else "", "@BRIDGE_START@": ("try { " + br + ".onStart(); } catch (Throwable t) { android.util.Log.e(\"AppBox\", \"bridge hook failed\", t); }") if br else "",
+                     "@BRIDGE_STOP@": ("try { " + br + ".onStop(); } catch (Throwable t) { android.util.Log.e(\"AppBox\", \"bridge hook failed\", t); }") if br else "", "@BRIDGE_DESTROY@": ("try { " + br + ".onDestroy(isFinishing()); } catch (Throwable t) { android.util.Log.e(\"AppBox\", \"bridge hook failed\", t); }") if br else "",
                      "@KEEPSERVER@": ("isFinishing() && " + br + ".keepAlive()") if br else "false", "@BACKJS@": back_js, "@STOPSVC@": "stopService(new Intent(this, KeepAliveService.class));" if keep else ""}.items():
             java = java.replace(k, v)
         files[f"app/src/main/java/{pkg.replace('.', '/')}/MainActivity.java"] = java
