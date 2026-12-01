@@ -1532,6 +1532,8 @@ class AppBox(CodeBox):
 android {{
   namespace '{pkg}'
   compileSdk 34
+  // aapt's default asset filter silently drops every directory whose name starts with '_' (anyio/_core, httpx/_transports, ...): keep them
+  androidResources {{ ignoreAssetsPattern '!.svn:!.git:!.ds_store:!*.scc:!CVS:!thumbs.db:!picasa.ini:!*~' }}
   ndkVersion '{ndk}'
   defaultConfig {{
     applicationId '{pkg}'; minSdk 24; targetSdk 34; versionCode 1; versionName '1.0'
