@@ -284,8 +284,19 @@ extern "C" void appbox_stop() {
   #include "webview.h"
 #endif
 static void on_signal(int) { g_stop = true; }
+// A double-clicked app gets no --app-dir: use the "app" folder next to the executable, wherever it was started from.
+static std::string default_app_dir() {
+    std::error_code ec;
+#ifdef _WIN32
+    char buf[MAX_PATH] = {0}; GetModuleFileNameA(nullptr, buf, MAX_PATH); std::filesystem::path exe(buf);
+#else
+    std::filesystem::path exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+#endif
+    auto app = exe.parent_path() / "app";
+    return std::filesystem::exists(app / "app.json", ec) ? app.string() : std::string(".");
+}
 int main(int argc, char** argv) {
-    std::string dir = "."; bool headless = false; int port = 0;
+    std::string dir = default_app_dir(); bool headless = false; int port = 0;
     for (int i = 1; i < argc; ++i) { std::string a = argv[i];
         if (a == "--app-dir" && i + 1 < argc) dir = argv[++i]; else if (a == "--headless") headless = true; else if (a == "--port" && i + 1 < argc) port = atoi(argv[++i]); }
     signal(SIGINT, on_signal); signal(SIGTERM, on_signal);
